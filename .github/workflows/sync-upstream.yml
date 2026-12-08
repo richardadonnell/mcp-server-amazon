@@ -1,12 +1,17 @@
 # Keeps this fork in sync with rigwild/mcp-server-amazon.
 # 1. Copies upstream main to the fork's main (fast-forward only).
 # 2. Rebases the 'personal' branch onto upstream main and force-pushes it.
-# On a rebase conflict or a failed build, nothing is pushed for 'personal'
-# and an issue is opened. Resolve it on your machine, then push.
+# On a rebase conflict, a failed build, or a workflow change upstream, nothing
+# is pushed and an issue is opened. Resolve it on your machine, then push.
 #
 # Needs the repo secret SYNC_TOKEN: a fine-grained token for this repo with
 # Contents (write) and Workflows (write) permissions. The default GITHUB_TOKEN
 # cannot push a rebased commit that contains this workflow file.
+#
+# Security: the job that runs repo code (npm, tsc) gets no secrets. The job
+# that has SYNC_TOKEN runs only git, on a fresh checkout, and never runs repo
+# code. Upstream changes to .github/workflows stop the sync for manual review,
+# because a pushed workflow file runs with this fork's secrets.
 name: Sync with upstream
 
 on:
@@ -19,62 +24,69 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  issues: write
+  contents: read
 
 env:
   UPSTREAM: https://github.com/rigwild/mcp-server-amazon.git
   BRANCH: personal
 
 jobs:
-  sync:
+  # No secrets in this job: it runs code from the repo and its dependencies.
+  rebase:
     runs-on: ubuntu-latest
+    outputs:
+      main_changed: ${{ steps.check.outputs.main_changed }}
+      personal_changed: ${{ steps.rebase.outputs.changed }}
+      old_main: ${{ steps.check.outputs.old_main }}
+      old_personal: ${{ steps.rebase.outputs.old }}
+      reason: ${{ steps.check.outputs.reason || steps.rebase.outputs.reason }}
+      conflicts: ${{ steps.rebase.outputs.conflicts }}
     steps:
-      - name: Check the token
-        env:
-          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
-        run: |
-          if [ -z "$SYNC_TOKEN" ]; then
-            echo "::error::The SYNC_TOKEN secret is not set. See the comment at the top of this workflow."
-            exit 1
-          fi
-
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.BRANCH }}
           fetch-depth: 0
-          token: ${{ secrets.SYNC_TOKEN }}
+          persist-credentials: false
 
-      - name: Fetch upstream
+      - name: Fetch upstream and check it
+        id: check
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add upstream "$UPSTREAM"
           git fetch upstream main
           git fetch origin main
-
-      - name: Sync main (fast-forward only)
-        run: |
-          if git merge-base --is-ancestor origin/main upstream/main; then
-            git push origin upstream/main:refs/heads/main
-          else
-            echo "::error::The fork's main has commits that are not upstream. It was not changed."
+          echo "old_main=$(git rev-parse origin/main)" >> "$GITHUB_OUTPUT"
+          if ! git merge-base --is-ancestor origin/main upstream/main; then
+            echo "reason=main-diverged" >> "$GITHUB_OUTPUT"
+            echo "::error::The fork's main has commits that are not upstream."
             exit 1
+          fi
+          CHANGED=$(git diff --name-only origin/main upstream/main -- .github/workflows)
+          if [ -n "$CHANGED" ]; then
+            echo "reason=upstream-workflows" >> "$GITHUB_OUTPUT"
+            echo "::error::Upstream changed workflow files: $CHANGED"
+            exit 1
+          fi
+          if [ "$(git rev-parse origin/main)" = "$(git rev-parse upstream/main)" ]; then
+            echo "main_changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "main_changed=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Rebase personal onto upstream main
         id: rebase
         run: |
-          OLD=$(git rev-parse HEAD)
-          echo "old=$OLD" >> "$GITHUB_OUTPUT"
+          echo "old=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           if git merge-base --is-ancestor upstream/main HEAD; then
             echo "Already up to date with upstream main."
             echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if ! git rebase upstream/main; then
-            git diff --name-only --diff-filter=U > conflicts.txt || true
+            echo "conflicts=$(git diff --name-only --diff-filter=U | paste -sd, -)" >> "$GITHUB_OUTPUT"
             git rebase --abort
-            echo "conflict=true" >> "$GITHUB_OUTPUT"
+            echo "reason=conflict" >> "$GITHUB_OUTPUT"
             exit 1
           fi
           echo "changed=true" >> "$GITHUB_OUTPUT"
@@ -86,23 +98,80 @@ jobs:
           cache: npm
 
       - name: Build the rebased branch
-        id: build
         if: steps.rebase.outputs.changed == 'true'
         env:
           PUPPETEER_SKIP_DOWNLOAD: 'true'
         run: |
-          npm ci
+          npm ci --ignore-scripts
           npm run build
 
-      - name: Push personal
-        if: steps.rebase.outputs.changed == 'true'
-        run: git push --force-with-lease="$BRANCH:${{ steps.rebase.outputs.old }}" origin "HEAD:$BRANCH"
+      - name: Save the result as a git bundle
+        if: steps.check.outputs.main_changed == 'true' || steps.rebase.outputs.changed == 'true'
+        run: |
+          git branch -f sync-personal HEAD
+          git branch -f sync-main upstream/main
+          git bundle create "$RUNNER_TEMP/sync.bundle" sync-personal sync-main
 
-      - name: Open an issue on failure
-        if: failure()
+      - uses: actions/upload-artifact@v4
+        if: steps.check.outputs.main_changed == 'true' || steps.rebase.outputs.changed == 'true'
+        with:
+          name: sync-bundle
+          path: ${{ runner.temp }}/sync.bundle
+          retention-days: 1
+
+  # Has SYNC_TOKEN. Runs only git on a fresh checkout: no npm, no repo scripts.
+  push:
+    needs: rebase
+    if: needs.rebase.outputs.main_changed == 'true' || needs.rebase.outputs.personal_changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BRANCH }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: sync-bundle
+          path: ${{ runner.temp }}
+
+      - name: Push main and personal
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+          MAIN_CHANGED: ${{ needs.rebase.outputs.main_changed }}
+          PERSONAL_CHANGED: ${{ needs.rebase.outputs.personal_changed }}
+          OLD_MAIN: ${{ needs.rebase.outputs.old_main }}
+          OLD_PERSONAL: ${{ needs.rebase.outputs.old_personal }}
+        run: |
+          if [ -z "$SYNC_TOKEN" ]; then
+            echo "::error::The SYNC_TOKEN secret is not set. See the comment at the top of this workflow."
+            exit 1
+          fi
+          git fetch "$RUNNER_TEMP/sync.bundle" \
+            sync-personal:refs/remotes/sync/personal sync-main:refs/remotes/sync/main
+          AUTH=$(printf 'x-access-token:%s' "$SYNC_TOKEN" | base64 -w0)
+          ARGS=()
+          [ "$MAIN_CHANGED" = "true" ] && ARGS+=(--force-with-lease="main:$OLD_MAIN" "refs/remotes/sync/main:refs/heads/main")
+          [ "$PERSONAL_CHANGED" = "true" ] && ARGS+=(--force-with-lease="$BRANCH:$OLD_PERSONAL" "refs/remotes/sync/personal:refs/heads/$BRANCH")
+          git -c core.hooksPath=/dev/null -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH" \
+            push --atomic origin "${ARGS[@]}"
+
+  # Only opens an issue. No SYNC_TOKEN.
+  report:
+    needs: [rebase, push]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open an issue
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REASON: ${{ needs.rebase.outputs.reason }}
+          CONFLICTS: ${{ needs.rebase.outputs.conflicts }}
         run: |
           TITLE="Upstream sync failed"
           if [ -n "$(gh issue list --state open --search "in:title \"$TITLE\"" --json number --jq '.[].number')" ]; then
@@ -110,23 +179,31 @@ jobs:
             exit 0
           fi
           {
-            echo "The scheduled sync with upstream failed: $RUN_URL"
+            echo "The sync with upstream failed: $RUN_URL"
             echo
-            if [ "${{ steps.rebase.outputs.conflict }}" = "true" ]; then
-              echo "The rebase of \`$BRANCH\` onto upstream main has conflicts in:"
-              echo
-              sed 's/^/- `/; s/$/`/' conflicts.txt 2>/dev/null || true
-              echo
-              echo "Fix it on your machine:"
-              echo
-              echo '```'
-              echo "git fetch origin && git switch $BRANCH && git rebase origin/main"
-              echo "# resolve the conflicts, then: git rebase --continue"
-              echo "git push --force-with-lease origin $BRANCH"
-              echo '```'
-            else
-              echo "See the run log for the step that failed. \`$BRANCH\` was not pushed."
-            fi
+            case "$REASON" in
+              conflict)
+                echo "The rebase of \`$BRANCH\` onto upstream main has conflicts in:"
+                echo
+                echo "$CONFLICTS" | tr ',' '\n' | sed 's/^/- `/; s/$/`/'
+                echo
+                echo "Fix it on your machine:"
+                echo
+                echo '```'
+                echo "git fetch origin && git fetch upstream"
+                echo "git switch $BRANCH && git rebase upstream/main"
+                echo "# resolve the conflicts, then: git rebase --continue"
+                echo "git push --force-with-lease origin $BRANCH"
+                echo '```' ;;
+              upstream-workflows)
+                echo "Upstream changed files in \`.github/workflows\`. A pushed workflow runs with this fork's secrets, so the sync stops for a manual review."
+                echo
+                echo "Read the changes, then sync \`main\` and rebase \`$BRANCH\` on your machine if they are safe." ;;
+              main-diverged)
+                echo "The fork's \`main\` has commits that are not in upstream main. The sync changed nothing." ;;
+              *)
+                echo "See the run log for the step that failed. Nothing was pushed." ;;
+            esac
             echo
             echo "Close this issue when it is fixed."
           } > body.md
