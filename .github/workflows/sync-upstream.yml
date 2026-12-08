@@ -10,7 +10,9 @@
 #
 # Security: the job that runs repo code (npm, tsc) gets no secrets. The job
 # that has SYNC_TOKEN runs only git, on a fresh checkout, and never runs repo
-# code. Upstream changes to .github/workflows stop the sync for manual review,
+# code. It repeats the rebase itself and checks that the result is the tree
+# that was built, so nothing that the build did can reach the push.
+# Upstream changes to .github/workflows stop the sync for manual review,
 # because a pushed workflow file runs with this fork's secrets.
 name: Sync with upstream
 
@@ -39,6 +41,9 @@ jobs:
       personal_changed: ${{ steps.rebase.outputs.changed }}
       old_main: ${{ steps.check.outputs.old_main }}
       old_personal: ${{ steps.rebase.outputs.old }}
+      # Recorded before any repo code runs. The push job checks against them.
+      upstream_sha: ${{ steps.check.outputs.upstream_sha }}
+      tree: ${{ steps.rebase.outputs.tree }}
       reason: ${{ steps.check.outputs.reason || steps.rebase.outputs.reason }}
       conflicts: ${{ steps.rebase.outputs.conflicts }}
     steps:
@@ -57,6 +62,7 @@ jobs:
           git fetch upstream main
           git fetch origin main
           echo "old_main=$(git rev-parse origin/main)" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=$(git rev-parse upstream/main)" >> "$GITHUB_OUTPUT"
           if ! git merge-base --is-ancestor origin/main upstream/main; then
             echo "reason=main-diverged" >> "$GITHUB_OUTPUT"
             echo "::error::The fork's main has commits that are not upstream."
@@ -89,6 +95,7 @@ jobs:
             echo "reason=conflict" >> "$GITHUB_OUTPUT"
             exit 1
           fi
+          echo "tree=$(git rev-parse HEAD^{tree})" >> "$GITHUB_OUTPUT"
           echo "changed=true" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-node@v4
@@ -105,21 +112,9 @@ jobs:
           npm ci --ignore-scripts
           npm run build
 
-      - name: Save the result as a git bundle
-        if: steps.check.outputs.main_changed == 'true' || steps.rebase.outputs.changed == 'true'
-        run: |
-          git branch -f sync-personal HEAD
-          git branch -f sync-main upstream/main
-          git bundle create "$RUNNER_TEMP/sync.bundle" sync-personal sync-main
-
-      - uses: actions/upload-artifact@v4
-        if: steps.check.outputs.main_changed == 'true' || steps.rebase.outputs.changed == 'true'
-        with:
-          name: sync-bundle
-          path: ${{ runner.temp }}/sync.bundle
-          retention-days: 1
-
   # Has SYNC_TOKEN. Runs only git on a fresh checkout: no npm, no repo scripts.
+  # It takes nothing from the rebase job except values recorded before any
+  # repo code ran. It repeats the rebase itself and checks the result.
   push:
     needs: rebase
     if: needs.rebase.outputs.main_changed == 'true' || needs.rebase.outputs.personal_changed == 'true'
@@ -127,14 +122,48 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.BRANCH }}
-          fetch-depth: 1
+          ref: ${{ needs.rebase.outputs.old_personal }}
+          fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
-        with:
-          name: sync-bundle
-          path: ${{ runner.temp }}
+      - name: Check upstream again and repeat the rebase
+        env:
+          PERSONAL_CHANGED: ${{ needs.rebase.outputs.personal_changed }}
+          OLD_MAIN: ${{ needs.rebase.outputs.old_main }}
+          OLD_PERSONAL: ${{ needs.rebase.outputs.old_personal }}
+          UPSTREAM_SHA: ${{ needs.rebase.outputs.upstream_sha }}
+          TREE: ${{ needs.rebase.outputs.tree }}
+        run: |
+          set -euo pipefail
+          for v in "$OLD_MAIN" "$OLD_PERSONAL" "$UPSTREAM_SHA"; do
+            [[ "$v" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Bad commit id from the rebase job."; exit 1; }
+          done
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config core.hooksPath /dev/null
+          git remote add upstream "$UPSTREAM"
+          git fetch upstream main
+          git fetch origin main
+          # The pinned upstream commit must really be on upstream main.
+          git merge-base --is-ancestor "$UPSTREAM_SHA" upstream/main \
+            || { echo "::error::The pinned upstream commit is not on upstream main."; exit 1; }
+          git merge-base --is-ancestor "$OLD_MAIN" "$UPSTREAM_SHA" \
+            || { echo "::error::The fork's main is not an ancestor of upstream main."; exit 1; }
+          if [ -n "$(git diff --name-only "$OLD_MAIN" "$UPSTREAM_SHA" -- .github/workflows)" ]; then
+            echo "::error::Upstream changed workflow files."; exit 1
+          fi
+          git branch -f sync-main "$UPSTREAM_SHA"
+          if [ "$PERSONAL_CHANGED" = "true" ]; then
+            [[ "$TREE" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Bad tree id from the rebase job."; exit 1; }
+            git switch -c sync-personal "$OLD_PERSONAL"
+            git rebase "$UPSTREAM_SHA"
+            # The result must be the exact tree that the rebase job built.
+            [ "$(git rev-parse HEAD^{tree})" = "$TREE" ] \
+              || { echo "::error::The rebase result does not match the tree that was built."; exit 1; }
+            if [ -n "$(git diff --name-only "$OLD_PERSONAL" HEAD -- .github/workflows)" ]; then
+              echo "::error::The rebase changed workflow files."; exit 1
+            fi
+          fi
 
       - name: Push main and personal
         env:
@@ -148,13 +177,11 @@ jobs:
             echo "::error::The SYNC_TOKEN secret is not set. See the comment at the top of this workflow."
             exit 1
           fi
-          git fetch "$RUNNER_TEMP/sync.bundle" \
-            sync-personal:refs/remotes/sync/personal sync-main:refs/remotes/sync/main
           AUTH=$(printf 'x-access-token:%s' "$SYNC_TOKEN" | base64 -w0)
           ARGS=()
-          [ "$MAIN_CHANGED" = "true" ] && ARGS+=(--force-with-lease="main:$OLD_MAIN" "refs/remotes/sync/main:refs/heads/main")
-          [ "$PERSONAL_CHANGED" = "true" ] && ARGS+=(--force-with-lease="$BRANCH:$OLD_PERSONAL" "refs/remotes/sync/personal:refs/heads/$BRANCH")
-          git -c core.hooksPath=/dev/null -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH" \
+          [ "$MAIN_CHANGED" = "true" ] && ARGS+=(--force-with-lease="main:$OLD_MAIN" "refs/heads/sync-main:refs/heads/main")
+          [ "$PERSONAL_CHANGED" = "true" ] && ARGS+=(--force-with-lease="$BRANCH:$OLD_PERSONAL" "refs/heads/sync-personal:refs/heads/$BRANCH")
+          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH" \
             push --atomic origin "${ARGS[@]}"
 
   # Only opens an issue. No SYNC_TOKEN.
